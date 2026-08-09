@@ -143,6 +143,9 @@ router.get('/api/chat/conversations', asyncHandler(async (req, res) => {
       result.push({ ...row, members });
     }
   }
+  res.json(result);
+}));
+
 // GET /api/chat/unread-count — количество непрочитанных сообщений
 router.get('/api/chat/unread-count', asyncHandler(async (req, res) => {
   const me = auth(req);
