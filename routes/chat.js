@@ -40,6 +40,19 @@ router.post('/api/user/heartbeat', asyncHandler(async (req, res) => {
   res.json({ ok: true, activity });
 }));
 
+// GET /api/chat/users — список пользователей для мессенджера
+router.get('/api/chat/users', asyncHandler(async (req, res) => {
+  const me = auth(req);
+  if (!me) return res.status(401).json({ error: 'Unauthorized' });
+  const db = await getDb();
+  const users = await db.all(`
+    SELECT id, username, uuid, avatar_url, avatar_type, current_activity, status_emoji, status_text
+    FROM users
+    ORDER BY username ASC
+  `);
+  res.json(users);
+}));
+
 // ─────────────────────────────────────────────
 // CHAT ROUTES
 // ─────────────────────────────────────────────
