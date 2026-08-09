@@ -143,7 +143,21 @@ router.get('/api/chat/conversations', asyncHandler(async (req, res) => {
       result.push({ ...row, members });
     }
   }
-  res.json(result);
+// GET /api/chat/unread-count — количество непрочитанных сообщений
+router.get('/api/chat/unread-count', asyncHandler(async (req, res) => {
+  const me = auth(req);
+  if (!me) return res.status(401).json({ error: 'Unauthorized' });
+  await ensureChatTables();
+  const db = await getDb();
+
+  const result = await db.get(`
+    SELECT COUNT(*) AS count
+    FROM chat_messages m
+    JOIN chat_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = ?
+    WHERE m.sender_id != ? AND (m.read_by IS NULL OR m.read_by NOT LIKE ?)
+  `, [me.id, me.id, `%${me.id}%`]);
+
+  res.json({ unread: result ? result.count : 0 });
 }));
 
 // GET /api/chat/messages/:conversationId — сообщения диалога
@@ -153,6 +167,15 @@ router.get('/api/chat/messages/:conversationId', asyncHandler(async (req, res) =
   await ensureChatTables();
   const db = await getDb();
   const { conversationId } = req.params;
+
+  // Маркируем как прочитанные
+  try {
+    await db.run(`
+      UPDATE chat_messages 
+      SET read_by = json_insert(read_by, '$[#]', ?)
+      WHERE conversation_id = ? AND sender_id != ? AND (read_by IS NULL OR read_by NOT LIKE ?)
+    `, [me.id, conversationId, me.id, `%${me.id}%`]);
+  } catch (_) {}
 
   // Проверяем что пользователь является участником
   const member = await db.get(
@@ -293,6 +316,69 @@ router.post('/api/chat/conversations/:id/invite', asyncHandler(async (req, res) 
   if (!isMember) return res.status(403).json({ error: 'Forbidden' });
 
   await db.run('INSERT OR IGNORE INTO chat_members (conversation_id, user_id) VALUES (?, ?)', [id, user_id]);
+  res.json({ ok: true });
+}));
+
+// DELETE /api/chat/conversations/:id — удалить диалог или выйти из него
+router.delete('/api/chat/conversations/:id', asyncHandler(async (req, res) => {
+  const me = auth(req);
+  if (!me) return res.status(401).json({ error: 'Unauthorized' });
+  await ensureChatTables();
+  const db = await getDb();
+  const { id } = req.params;
+
+  const conv = await db.get('SELECT * FROM chat_conversations WHERE id = ?', [id]);
+  if (!conv) return res.status(404).json({ error: 'Conversation not found' });
+
+  await db.run('DELETE FROM chat_members WHERE conversation_id = ? AND user_id = ?', [id, me.id]);
+
+  const remaining = await db.get('SELECT COUNT(*) AS count FROM chat_members WHERE conversation_id = ?', [id]);
+  if (!remaining || remaining.count === 0 || conv.created_by === me.id) {
+    await db.run('DELETE FROM chat_conversations WHERE id = ?', [id]);
+    await db.run('DELETE FROM chat_messages WHERE conversation_id = ?', [id]);
+    await db.run('DELETE FROM chat_members WHERE conversation_id = ?', [id]);
+  }
+
+  res.json({ ok: true });
+}));
+
+// GET /api/chat/conversations/:id/members — список участников группы
+router.get('/api/chat/conversations/:id/members', asyncHandler(async (req, res) => {
+  const me = auth(req);
+  if (!me) return res.status(401).json({ error: 'Unauthorized' });
+  await ensureChatTables();
+  const db = await getDb();
+  const { id } = req.params;
+
+  const isMember = await db.get('SELECT 1 FROM chat_members WHERE conversation_id = ? AND user_id = ?', [id, me.id]);
+  if (!isMember) return res.status(403).json({ error: 'Forbidden' });
+
+  const members = await db.all(`
+    SELECT u.id, u.username, u.uuid, u.avatar_url, u.avatar_type, u.current_activity, u.status_emoji, u.status_text
+    FROM chat_members cm JOIN users u ON u.id = cm.user_id
+    WHERE cm.conversation_id = ?
+    ORDER BY u.username ASC
+  `, [id]);
+
+  res.json(members);
+}));
+
+// DELETE /api/chat/conversations/:id/members/:userId — исключить участника из группы
+router.delete('/api/chat/conversations/:id/members/:userId', asyncHandler(async (req, res) => {
+  const me = auth(req);
+  if (!me) return res.status(401).json({ error: 'Unauthorized' });
+  await ensureChatTables();
+  const db = await getDb();
+  const { id, userId } = req.params;
+
+  const conv = await db.get('SELECT * FROM chat_conversations WHERE id = ?', [id]);
+  if (!conv || conv.type !== 'group') return res.status(404).json({ error: 'Group not found' });
+
+  if (conv.created_by !== me.id && String(me.id) !== String(userId)) {
+    return res.status(403).json({ error: 'Only group creator can kick members' });
+  }
+
+  await db.run('DELETE FROM chat_members WHERE conversation_id = ? AND user_id = ?', [id, userId]);
   res.json({ ok: true });
 }));
 
