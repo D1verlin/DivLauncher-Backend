@@ -10,6 +10,7 @@ const profileRouter = require('./routes/profile');
 const skinsRouter = require('./routes/skins');
 const adminRouter = require('./routes/admin');
 const badgesRouter = require('./routes/badges');
+const chatRouter = require('./routes/chat');
 
 const app = express();
 
@@ -41,6 +42,7 @@ app.use(profileRouter);
 app.use(skinsRouter);
 app.use(adminRouter);
 app.use(badgesRouter);
+app.use(chatRouter);
 
 // Global error handler middleware
 app.use((err, req, res, next) => {

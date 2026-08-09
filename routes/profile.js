@@ -40,7 +40,13 @@ router.get('/api/profile', asyncHandler(async (req, res) => {
 
     if (!user) return res.status(404).send();
 
-    res.json(user);
+    // Rotate JWT token so webToken stays fresh as long as the user uses the app
+    const newToken = jwt.sign({ id: user.id, username: user.username, uuid: user.uuid, is_admin: user.is_admin }, JWT_SECRET, { expiresIn: '7d' });
+
+    res.json({
+      ...user,
+      newToken
+    });
   } catch (err) {
     res.status(401).send();
   }
