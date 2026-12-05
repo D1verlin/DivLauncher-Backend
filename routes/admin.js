@@ -240,33 +240,130 @@ router.delete('/api/admin/badges/:id', requireAdmin, asyncHandler(async (req, re
 
 // --- Admin R2 Routes ---
 
+const R2_PUBLIC_BASE = R2_MODS_PUBLIC_URL.replace(/\/+$/, '');
+
+// Helper: safely extract R2 object key from explicit `key` or public `url`
+function resolveR2Key({ key, url }) {
+  let rawKey = '';
+  if (typeof key === 'string' && key.trim()) {
+    rawKey = key.trim();
+  } else if (typeof url === 'string' && url.trim()) {
+    let parsed;
+    try {
+      parsed = new URL(url.trim());
+    } catch {
+      return { error: 'Invalid url parameter' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { error: 'URL must use http or https protocol' };
+    }
+    try {
+      rawKey = decodeURIComponent(parsed.pathname);
+    } catch {
+      return { error: 'Malformed URL pathname' };
+    }
+  } else {
+    return { error: 'Missing key or url parameter' };
+  }
+
+  rawKey = rawKey.replace(/^\/+/, '');
+  if (!rawKey) {
+    return { error: 'Resolved R2 key is empty' };
+  }
+  if (rawKey.includes('\0') || rawKey.includes('\\')) {
+    return { error: 'Invalid characters in R2 key' };
+  }
+  const segments = rawKey.split('/');
+  if (segments.some(seg => seg === '..' || seg === '.')) {
+    return { error: 'Path traversal is not allowed in R2 key' };
+  }
+
+  return { key: rawKey };
+}
+
+// Helper: validate files.json manifest structure and entries
+function validateFilesManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return 'Manifest must be a JSON object';
+  }
+  if (!Array.isArray(manifest.files)) {
+    return 'Manifest must contain a "files" array';
+  }
+  for (let i = 0; i < manifest.files.length; i++) {
+    const entry = manifest.files[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return `files[${i}] must be an object`;
+    }
+    if (typeof entry.path !== 'string' || !entry.path.trim()) {
+      return `files[${i}].path must be a non-empty string`;
+    }
+    const p = entry.path;
+    if (p.includes('\0') || p.startsWith('/') || p.startsWith('\\') || /^[a-zA-Z]:/.test(p)) {
+      return `files[${i}].path must be a relative path without leading slash or drive letter`;
+    }
+    if (p.split(/[/\\]/).some(seg => seg === '..')) {
+      return `files[${i}].path must not contain path traversal ("..")`;
+    }
+    if (typeof entry.url !== 'string' || !entry.url.trim()) {
+      return `files[${i}].url must be a non-empty string`;
+    }
+  }
+  return null;
+}
+
 // GET /api/admin/r2/list
 router.get('/api/admin/r2/list', requireAdmin, asyncHandler(async (req, res) => {
-  const { prefix = '' } = req.query;
-  console.log(`[R2 list] bucket=${R2_MODS_BUCKET} prefix="${prefix}"`);
+  const { prefix = '', recursive } = req.query;
+  const isRecursive = recursive === 'true' || recursive === '1';
+  console.log(`[R2 list] bucket=${R2_MODS_BUCKET} prefix="${prefix}" recursive=${isRecursive}`);
   const s3 = getR2ModsClient();
-  const cmd = new ListObjectsV2Command({
-    Bucket: R2_MODS_BUCKET,
-    Prefix: prefix,
-    Delimiter: '/'
-  });
-  const data = await s3.send(cmd);
-  console.log(`[R2 list] Contents=${data.Contents?.length || 0} Prefixes=${data.CommonPrefixes?.length || 0}`);
-  const files = (data.Contents || [])
-    .filter(obj => obj.Key !== prefix)
+
+  const allContents = [];
+  const allCommonPrefixes = [];
+  let continuationToken;
+
+  do {
+    const params = {
+      Bucket: R2_MODS_BUCKET,
+      Prefix: prefix
+    };
+    if (!isRecursive) {
+      params.Delimiter = '/';
+    }
+    if (continuationToken) {
+      params.ContinuationToken = continuationToken;
+    }
+    const data = await s3.send(new ListObjectsV2Command(params));
+    if (data.Contents) allContents.push(...data.Contents);
+    if (data.CommonPrefixes) allCommonPrefixes.push(...data.CommonPrefixes);
+    continuationToken = data.IsTruncated ? data.NextContinuationToken : undefined;
+  } while (continuationToken);
+
+  console.log(`[R2 list] Contents=${allContents.length} Prefixes=${allCommonPrefixes.length}`);
+  const files = allContents
+    .filter(obj => obj.Key !== prefix && !obj.Key.endsWith('/'))
     .map(obj => ({
       key: obj.Key,
-      name: obj.Key.replace(prefix, ''),
+      name: obj.Key.startsWith(prefix) ? obj.Key.slice(prefix.length) : obj.Key,
       size: obj.Size,
       lastModified: obj.LastModified,
-      url: `${R2_MODS_PUBLIC_URL}/${obj.Key}`
+      url: `${R2_PUBLIC_BASE}/${obj.Key}`
     }));
-  const folders = (data.CommonPrefixes || []).map(cp => ({
-    key: cp.Prefix,
-    name: cp.Prefix.replace(prefix, '').replace('/', ''),
-    isFolder: true
-  }));
-  res.json({ files, folders, prefix });
+
+  const seenFolders = new Set();
+  const folders = [];
+  for (const cp of allCommonPrefixes) {
+    if (!cp.Prefix || seenFolders.has(cp.Prefix)) continue;
+    seenFolders.add(cp.Prefix);
+    const rel = cp.Prefix.startsWith(prefix) ? cp.Prefix.slice(prefix.length) : cp.Prefix;
+    folders.push({
+      key: cp.Prefix,
+      name: rel.replace(/\/$/, ''),
+      isFolder: true
+    });
+  }
+
+  res.json({ success: true, files, folders, prefix });
 }));
 
 // POST /api/admin/r2/upload
@@ -342,6 +439,66 @@ router.put('/api/admin/r2/mods-json', requireAdmin, asyncHandler(async (req, res
     ContentType: 'application/json'
   }));
   res.json({ success: true, key, url: `${R2_MODS_PUBLIC_URL}/${key}` });
+}));
+
+// GET /api/admin/r2/files-manifest
+router.get('/api/admin/r2/files-manifest', requireAdmin, asyncHandler(async (req, res) => {
+  const resolved = resolveR2Key({ key: req.query.key, url: req.query.url });
+  if (resolved.error) {
+    return res.status(400).json({ error: 'InvalidKey', message: resolved.error });
+  }
+  const r2Key = resolved.key;
+  console.log(`[R2 files-manifest GET] bucket=${R2_MODS_BUCKET} key="${r2Key}"`);
+  const s3 = getR2ModsClient();
+  try {
+    const cmd = new GetObjectCommand({ Bucket: R2_MODS_BUCKET, Key: r2Key });
+    const data = await s3.send(cmd);
+    const buf = await streamToBuffer(data.Body);
+    console.log(`[R2 files-manifest GET] success, bytes=${buf.length}`);
+    let manifest;
+    try {
+      manifest = JSON.parse(buf.toString('utf8'));
+    } catch (parseErr) {
+      return res.status(422).json({ error: 'InvalidManifestJson', message: `Failed to parse manifest JSON: ${parseErr.message}` });
+    }
+    res.json({ success: true, manifest });
+  } catch (err) {
+    console.error(`[R2 files-manifest GET] error: ${err.name} - ${err.message}`);
+    if (err.name === 'NoSuchKey' || err.$metadata?.httpStatusCode === 404) {
+      res.json({ success: true, manifest: { version: 1, files: [] }, notFound: true });
+    } else {
+      res.status(500).json({ error: err.name, message: err.message });
+    }
+  }
+}));
+
+// PUT /api/admin/r2/files-manifest
+router.put('/api/admin/r2/files-manifest', requireAdmin, asyncHandler(async (req, res) => {
+  const { key: bodyKey, url: bodyUrl, manifest } = req.body || {};
+  const resolved = resolveR2Key({
+    key: bodyKey !== undefined ? bodyKey : req.query.key,
+    url: bodyUrl !== undefined ? bodyUrl : req.query.url
+  });
+  if (resolved.error) {
+    return res.status(400).json({ error: 'InvalidKey', message: resolved.error });
+  }
+  const r2Key = resolved.key;
+
+  const validationError = validateFilesManifest(manifest);
+  if (validationError) {
+    return res.status(400).json({ error: 'InvalidManifest', message: validationError });
+  }
+
+  const content = JSON.stringify(manifest, null, 2);
+  console.log(`[R2 files-manifest PUT] bucket=${R2_MODS_BUCKET} key="${r2Key}" files=${manifest.files.length} bytes=${content.length}`);
+  const s3 = getR2ModsClient();
+  await s3.send(new PutObjectCommand({
+    Bucket: R2_MODS_BUCKET,
+    Key: r2Key,
+    Body: content,
+    ContentType: 'application/json'
+  }));
+  res.json({ success: true, key: r2Key, url: `${R2_PUBLIC_BASE}/${r2Key}` });
 }));
 
 module.exports = router;

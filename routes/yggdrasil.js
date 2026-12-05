@@ -119,7 +119,12 @@ router.get('/sessionserver/session/minecraft/hasJoined', asyncHandler(async (req
     textures: {}
   };
 
-  if (user.skin_url) textures.textures.SKIN = { url: getFullUrl(req, user.skin_url) };
+  if (user.skin_url) {
+    textures.textures.SKIN = { url: getFullUrl(req, user.skin_url) };
+    if (user.skin_model === 'slim') {
+      textures.textures.SKIN.metadata = { model: 'slim' };
+    }
+  }
   if (user.cape_url) textures.textures.CAPE = { url: getFullUrl(req, user.cape_url) };
 
   const texturesBase64 = Buffer.from(JSON.stringify(textures)).toString('base64');
@@ -160,7 +165,12 @@ router.get('/sessionserver/session/minecraft/profile/:uuid', asyncHandler(async 
     textures: {}
   };
 
-  if (user.skin_url) textures.textures.SKIN = { url: getFullUrl(req, user.skin_url) };
+  if (user.skin_url) {
+    textures.textures.SKIN = { url: getFullUrl(req, user.skin_url) };
+    if (user.skin_model === 'slim') {
+      textures.textures.SKIN.metadata = { model: 'slim' };
+    }
+  }
   if (user.cape_url) textures.textures.CAPE = { url: getFullUrl(req, user.cape_url) };
 
   const texturesBase64 = Buffer.from(JSON.stringify(textures)).toString('base64');
@@ -182,6 +192,30 @@ router.get('/sessionserver/session/minecraft/profile/:uuid', asyncHandler(async 
     name: user.username,
     properties
   });
+}));
+
+// Lookup UUIDs by usernames (used by CustomSkinLoader Yggdrasil & authlib-injector)
+router.post('/api/profiles/minecraft', asyncHandler(async (req, res) => {
+  const names = Array.isArray(req.body) ? req.body.filter(n => typeof n === 'string' && n.trim()) : [];
+  if (names.length === 0) {
+    return res.json([]);
+  }
+  const db = await getDb();
+  const placeholders = names.map(() => '?').join(', ');
+  const users = await db.all(
+    `SELECT uuid, username FROM users WHERE LOWER(username) IN (${placeholders})`,
+    names.map(n => n.toLowerCase())
+  );
+  res.json(users.map(u => ({ id: stripUUID(u.uuid), name: u.username })));
+}));
+
+router.get('/api/users/profiles/minecraft/:username', asyncHandler(async (req, res) => {
+  const db = await getDb();
+  const user = await db.get('SELECT uuid, username FROM users WHERE LOWER(username) = ?', [req.params.username.toLowerCase()]);
+  if (!user) {
+    return res.status(204).send();
+  }
+  res.json({ id: stripUUID(user.uuid), name: user.username });
 }));
 
 module.exports = router;

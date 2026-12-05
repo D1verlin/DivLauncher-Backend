@@ -23,10 +23,14 @@ app.use((req, res, next) => {
   next();
 });
 
-// Route rewrite middleware to support Yggdrasil apiRoot paths from CustomSkinLoader
+// Route rewrite middleware to support Yggdrasil apiRoot paths from CustomSkinLoader & authlib-injector
 app.use((req, res, next) => {
   if (req.url.startsWith('/api/yggdrasil/sessionserver')) {
     req.url = req.url.replace('/api/yggdrasil/sessionserver', '/sessionserver');
+  } else if (req.url.startsWith('/api/yggdrasil/authserver')) {
+    req.url = req.url.replace('/api/yggdrasil/authserver', '/authserver');
+  } else if (req.url.startsWith('/api/yggdrasil/api/')) {
+    req.url = req.url.replace('/api/yggdrasil/api/', '/api/');
   }
   next();
 });
