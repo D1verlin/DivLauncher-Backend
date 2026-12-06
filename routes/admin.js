@@ -1,7 +1,7 @@
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const multer = require('multer');
-const { ListObjectsV2Command, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
+const { ListObjectsV2Command, PutObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { Upload } = require('@aws-sdk/lib-storage');
 const { getDb } = require('../db');
 const { JWT_SECRET, R2_MODS_BUCKET, R2_MODS_PUBLIC_URL, getR2ModsClient } = require('../config');
@@ -418,6 +418,7 @@ router.get('/api/admin/r2/mods-json', requireAdmin, asyncHandler(async (req, res
   } catch (err) {
     console.error(`[R2 mods-json GET] error: ${err.name} - ${err.message}`);
     if (err.name === 'NoSuchKey' || err.$metadata?.httpStatusCode === 404) {
+      res.set('X-R2-Not-Found', '1');
       res.json([]);
     } else {
       res.status(500).json({ error: err.name, message: err.message });
@@ -499,6 +500,105 @@ router.put('/api/admin/r2/files-manifest', requireAdmin, asyncHandler(async (req
     ContentType: 'application/json'
   }));
   res.json({ success: true, key: r2Key, url: `${R2_PUBLIC_BASE}/${r2Key}` });
+}));
+
+// Helper: check if an object exists on R2 using HeadObjectCommand
+async function r2ObjectExists(s3, key) {
+  try {
+    await s3.send(new HeadObjectCommand({ Bucket: R2_MODS_BUCKET, Key: key }));
+    return true;
+  } catch (err) {
+    if (err.name === 'NotFound' || err.name === 'NoSuchKey' || err.$metadata?.httpStatusCode === 404) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+// Helper: check whether a URL belongs to our R2 public origin (non-URLs are treated as local R2 keys)
+function isExternalManifestUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsedUrl = new URL(trimmed);
+    const r2Base = new URL(R2_PUBLIC_BASE);
+    return parsedUrl.origin.toLowerCase() !== r2Base.origin.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+// POST /api/admin/r2/ensure-pack-manifests
+router.post('/api/admin/r2/ensure-pack-manifests', requireAdmin, asyncHandler(async (req, res) => {
+  const { packId, modsJsonUrl, filesManifestUrl } = req.body || {};
+  const cleanId = typeof packId === 'string'
+    ? packId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '')
+    : '';
+
+  const s3 = getR2ModsClient();
+  const created = { modsJson: false, filesJson: false };
+  const skipped = { modsJson: false, filesJson: false };
+
+  // 1. Ensure mods.json
+  const rawModsTarget = (typeof modsJsonUrl === 'string' && modsJsonUrl.trim())
+    ? modsJsonUrl.trim()
+    : (cleanId ? `DivLauncher/${cleanId}/mods.json` : '');
+
+  if (!rawModsTarget || isExternalManifestUrl(rawModsTarget)) {
+    skipped.modsJson = true;
+  } else {
+    const resolvedMods = /^https?:\/\//i.test(rawModsTarget)
+      ? resolveR2Key({ url: rawModsTarget })
+      : resolveR2Key({ key: rawModsTarget });
+    if (resolvedMods.error) {
+      return res.status(400).json({ error: 'InvalidModsJsonKey', message: resolvedMods.error });
+    }
+    const exists = await r2ObjectExists(s3, resolvedMods.key);
+    if (exists) {
+      skipped.modsJson = true;
+    } else {
+      console.log(`[R2 ensure-pack-manifests] Creating missing mods.json at "${resolvedMods.key}"`);
+      await s3.send(new PutObjectCommand({
+        Bucket: R2_MODS_BUCKET,
+        Key: resolvedMods.key,
+        Body: JSON.stringify([], null, 2),
+        ContentType: 'application/json'
+      }));
+      created.modsJson = true;
+    }
+  }
+
+  // 2. Ensure files.json (only when filesManifestUrl is provided)
+  const rawFilesTarget = (typeof filesManifestUrl === 'string' && filesManifestUrl.trim())
+    ? filesManifestUrl.trim()
+    : '';
+
+  if (!rawFilesTarget || isExternalManifestUrl(rawFilesTarget)) {
+    skipped.filesJson = true;
+  } else {
+    const resolvedFiles = /^https?:\/\//i.test(rawFilesTarget)
+      ? resolveR2Key({ url: rawFilesTarget })
+      : resolveR2Key({ key: rawFilesTarget });
+    if (resolvedFiles.error) {
+      return res.status(400).json({ error: 'InvalidFilesManifestKey', message: resolvedFiles.error });
+    }
+    const exists = await r2ObjectExists(s3, resolvedFiles.key);
+    if (exists) {
+      skipped.filesJson = true;
+    } else {
+      console.log(`[R2 ensure-pack-manifests] Creating missing files.json at "${resolvedFiles.key}"`);
+      await s3.send(new PutObjectCommand({
+        Bucket: R2_MODS_BUCKET,
+        Key: resolvedFiles.key,
+        Body: JSON.stringify({ version: 1, files: [] }, null, 2),
+        ContentType: 'application/json'
+      }));
+      created.filesJson = true;
+    }
+  }
+
+  res.json({ success: true, created, skipped });
 }));
 
 module.exports = router;
