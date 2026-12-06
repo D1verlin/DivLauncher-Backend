@@ -179,6 +179,62 @@ router.post('/api/profile/cape', (req, res, next) => {
   }
 }));
 
+// DELETE /api/profile/cape
+router.delete('/api/profile/cape', asyncHandler(async (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) {
+    return res.status(401).json({ error: 'Unauthorized', errorMessage: 'Требуется авторизация' });
+  }
+  const token = authHeader.split(' ')[1];
+  if (!token) {
+    return res.status(401).json({ error: 'Unauthorized', errorMessage: 'Требуется авторизация' });
+  }
+
+  let decoded;
+  try {
+    decoded = jwt.verify(token, JWT_SECRET);
+  } catch (err) {
+    return res.status(401).json({ error: 'InvalidToken', errorMessage: 'Недействительный токен авторизации' });
+  }
+
+  try {
+    const db = await getDb();
+    const user = await db.get('SELECT cape_url FROM users WHERE id = ?', [decoded.id]);
+
+    const pathsToDelete = new Set([path.join(capesDir, `${decoded.id}.png`)]);
+    if (user && user.cape_url && user.cape_url.startsWith('/uploads/capes/')) {
+      const relativePath = user.cape_url.split('?')[0];
+      const resolvedPath = path.resolve(path.join(__dirname, '..', relativePath));
+      if (resolvedPath.startsWith(path.resolve(capesDir) + path.sep)) {
+        pathsToDelete.add(resolvedPath);
+      }
+    }
+
+    for (const filePath of pathsToDelete) {
+      try {
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+        }
+      } catch (unlinkErr) {
+        if (unlinkErr.code !== 'ENOENT') {
+          console.error('Cape file delete warning:', unlinkErr);
+        }
+      }
+    }
+
+    await db.run('UPDATE users SET cape_url = NULL WHERE id = ?', [decoded.id]);
+
+    if (!res.destroyed && !res.headersSent) {
+      res.json({ success: true, message: 'Cape deleted', cape_url: null });
+    }
+  } catch (err) {
+    console.error('Cape delete error:', err);
+    if (!res.destroyed && !res.headersSent) {
+      res.status(500).json({ error: 'DeleteFailed', errorMessage: err.message });
+    }
+  }
+}));
+
 // POST /api/profile/background
 router.post('/api/profile/background', (req, res, next) => {
   uploadMemory.single('background')(req, res, (err) => {

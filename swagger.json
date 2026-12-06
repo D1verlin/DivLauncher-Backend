@@ -245,6 +245,31 @@
             "description": "Не авторизован"
           }
         }
+      },
+      "delete": {
+        "summary": "Удаление плаща пользователя",
+        "tags": ["Web Frontend API"],
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Плащ удален",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "message": { "type": "string", "example": "Cape deleted" },
+                    "cape_url": { "type": "string", "nullable": true, "example": null }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Не авторизован"
+          }
+        }
       }
     },
     "/api/admin/users": {
