@@ -1,7 +1,7 @@
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const multer = require('multer');
-const { ListObjectsV2Command, PutObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
+const { ListObjectsV2Command, PutObjectCommand, DeleteObjectCommand, DeleteObjectsCommand, GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { Upload } = require('@aws-sdk/lib-storage');
 const { getDb } = require('../db');
 const { JWT_SECRET, R2_MODS_BUCKET, R2_MODS_PUBLIC_URL, getR2ModsClient } = require('../config');
@@ -400,6 +400,105 @@ router.delete('/api/admin/r2/delete', requireAdmin, asyncHandler(async (req, res
   const s3 = getR2ModsClient();
   await s3.send(new DeleteObjectCommand({ Bucket: R2_MODS_BUCKET, Key: key }));
   res.json({ success: true, key });
+}));
+
+// POST /api/admin/r2/delete-prefix
+router.post('/api/admin/r2/delete-prefix', requireAdmin, asyncHandler(async (req, res) => {
+  const { prefix, keys } = req.body || {};
+
+  // Validate prefix: must be DivLauncher/<packId>/ and not a protected folder
+  const rawPrefix = typeof prefix === 'string' ? prefix.trim() : '';
+  const prefixMatch = rawPrefix.match(/^DivLauncher\/([a-z0-9_-]+)\/$/i);
+  if (!prefixMatch) {
+    return res.status(400).json({
+      error: 'InvalidPrefix',
+      message: 'Prefix must match DivLauncher/<packId>/'
+    });
+  }
+  const packSegment = prefixMatch[1].toLowerCase();
+  if (packSegment === 'updates' || packSegment === 'packs') {
+    return res.status(400).json({
+      error: 'ProtectedPrefix',
+      message: `Deleting protected prefix "${rawPrefix}" is not allowed`
+    });
+  }
+
+  // Validate optional extra keys
+  if (keys !== undefined && !Array.isArray(keys)) {
+    return res.status(400).json({
+      error: 'InvalidKeys',
+      message: 'keys must be an array of strings'
+    });
+  }
+
+  const validatedKeys = [];
+  for (const rawKey of (keys || [])) {
+    const resolved = resolveR2Key({ key: rawKey });
+    if (resolved.error) {
+      return res.status(400).json({
+        error: 'InvalidKey',
+        message: resolved.error
+      });
+    }
+    if (resolved.key.toLowerCase() === 'divlauncher/modpacks.json') {
+      return res.status(400).json({
+        error: 'ProtectedKey',
+        message: 'Deleting DivLauncher/modpacks.json is not allowed'
+      });
+    }
+    validatedKeys.push(resolved.key);
+  }
+
+  const s3 = getR2ModsClient();
+  const keySet = new Set();
+  let continuationToken;
+
+  do {
+    const params = {
+      Bucket: R2_MODS_BUCKET,
+      Prefix: rawPrefix
+    };
+    if (continuationToken) {
+      params.ContinuationToken = continuationToken;
+    }
+    const data = await s3.send(new ListObjectsV2Command(params));
+    if (data.Contents) {
+      for (const obj of data.Contents) {
+        if (obj.Key && obj.Key.toLowerCase() !== 'divlauncher/modpacks.json') {
+          keySet.add(obj.Key);
+        }
+      }
+    }
+    continuationToken = data.IsTruncated ? data.NextContinuationToken : undefined;
+  } while (continuationToken);
+
+  for (const k of validatedKeys) {
+    if (k.toLowerCase() !== 'divlauncher/modpacks.json') {
+      keySet.add(k);
+    }
+  }
+
+  const allKeys = Array.from(keySet);
+  let deletedCount = 0;
+
+  for (let i = 0; i < allKeys.length; i += 1000) {
+    const chunk = allKeys.slice(i, i + 1000);
+    const result = await s3.send(new DeleteObjectsCommand({
+      Bucket: R2_MODS_BUCKET,
+      Delete: {
+        Objects: chunk.map(Key => ({ Key })),
+        Quiet: true
+      }
+    }));
+    const errorCount = Array.isArray(result.Errors) ? result.Errors.length : 0;
+    if (errorCount > 0) {
+      console.error('[R2 delete-prefix] DeleteObjectsCommand errors:', result.Errors);
+    }
+    deletedCount += chunk.length - errorCount;
+  }
+
+  console.log(`[R2 delete-prefix] bucket=${R2_MODS_BUCKET} prefix="${rawPrefix}" extraKeys=${validatedKeys.length} total=${allKeys.length} deleted=${deletedCount}`);
+  res.json({ success: true, deletedCount });
 }));
 
 // GET /api/admin/r2/mods-json
