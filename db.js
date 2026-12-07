@@ -62,14 +62,28 @@ async function getDb() {
       CREATE TABLE IF NOT EXISTS pack_servers (
         pack_id TEXT PRIMARY KEY,
         enabled INTEGER NOT NULL DEFAULT 1,
+        mode TEXT NOT NULL DEFAULT 'rcon',
         public_address TEXT DEFAULT '',
-        rcon_host TEXT NOT NULL,
+        rcon_host TEXT NOT NULL DEFAULT '',
         rcon_port INTEGER NOT NULL DEFAULT 25575,
-        rcon_password TEXT NOT NULL,
+        rcon_password TEXT NOT NULL DEFAULT '',
         tps_command TEXT DEFAULT 'auto',
+        mod_token TEXT DEFAULT '',
         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
       )
     `);
+
+    try {
+      await dbInstance.exec(`ALTER TABLE pack_servers ADD COLUMN mode TEXT NOT NULL DEFAULT 'rcon'`);
+    } catch (e) {
+      // Column might already exist, ignore
+    }
+
+    try {
+      await dbInstance.exec(`ALTER TABLE pack_servers ADD COLUMN mod_token TEXT DEFAULT ''`);
+    } catch (e) {
+      // Column might already exist, ignore
+    }
 
     try {
       const badgeCount = await dbInstance.get('SELECT COUNT(*) as count FROM badges');

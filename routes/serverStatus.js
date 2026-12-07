@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const express = require('express');
 const { getDb } = require('../db');
 const { requireAdmin } = require('../middleware/auth');
@@ -8,16 +9,67 @@ const router = express.Router();
 
 const CACHE_TTL_MS = 15_000;
 const REFRESH_COOLDOWN_MS = 3_000;
+const MOD_SNAPSHOT_TTL_MS = 45_000;
 
 // In-memory cache & single-flight state keyed by packId
 const statusCache = new Map(); // packId -> { data, fetchedAt }
 const inFlight = new Map(); // packId -> Promise<object>
 const detectedTpsCommands = new Map(); // packId -> string
+const modSnapshots = new Map(); // packId -> { playersOnline, maxPlayers, tps, mspt, players, receivedAt }
 
-function invalidatePackCache(packId) {
+function normalizeMode(mode) {
+  return String(mode || '').trim().toLowerCase() === 'mod' ? 'mod' : 'rcon';
+}
+
+function tokensEqual(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string') {
+    return false;
+  }
+  const bufA = Buffer.from(provided, 'utf8');
+  const bufB = Buffer.from(expected, 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function extractModToken(req) {
+  const authHeader = req.headers && req.headers.authorization;
+  if (typeof authHeader === 'string') {
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (match && match[1]) {
+      return match[1].trim();
+    }
+  }
+  const serverTokenHeader = req.headers && req.headers['x-server-token'];
+  if (typeof serverTokenHeader === 'string' && serverTokenHeader.trim()) {
+    return serverTokenHeader.trim();
+  }
+  return '';
+}
+
+function extractPlayerNames(players) {
+  if (!Array.isArray(players)) return [];
+  const names = [];
+  for (const item of players) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed) names.push(trimmed);
+    } else if (item && typeof item === 'object' && typeof item.name === 'string') {
+      const trimmed = item.name.trim();
+      if (trimmed) names.push(trimmed);
+    }
+  }
+  return names;
+}
+
+function invalidatePackCache(packId, { clearModSnapshot = false } = {}) {
   statusCache.delete(packId);
   inFlight.delete(packId);
   detectedTpsCommands.delete(packId);
+  if (clearModSnapshot) {
+    modSnapshots.delete(packId);
+  }
 }
 
 /**
@@ -94,6 +146,7 @@ async function fetchLivePackStatus(db, row) {
     return {
       configured: true,
       online: true,
+      mode: 'rcon',
       publicAddress: row.public_address || '',
       playersOnline: result.playersOnline,
       maxPlayers: result.maxPlayers,
@@ -107,6 +160,7 @@ async function fetchLivePackStatus(db, row) {
     return {
       configured: true,
       online: false,
+      mode: 'rcon',
       publicAddress: row.public_address || '',
       playersOnline: 0,
       maxPlayers: 0,
@@ -118,7 +172,53 @@ async function fetchLivePackStatus(db, row) {
   }
 }
 
-// 1. GET /api/server-status/:packId (public, 15s TTL cache + single-flight)
+// 0. POST /api/server-status/report (Server Mod Push endpoint)
+router.post('/server-status/report', asyncHandler(async (req, res) => {
+  const {
+    packId,
+    playersOnline,
+    maxPlayers,
+    tps,
+    mspt,
+    players,
+  } = req.body || {};
+
+  const cleanPackId = typeof packId === 'string' ? packId.trim() : '';
+  if (!cleanPackId) {
+    return res.status(400).json({ error: 'packId is required' });
+  }
+
+  const db = await getDb();
+  const row = await db.get('SELECT * FROM pack_servers WHERE pack_id = ?', [cleanPackId]);
+  if (!row || Number(row.enabled) === 0 || normalizeMode(row.mode) !== 'mod') {
+    return res.status(404).json({ error: 'Pack server is not configured in mod mode' });
+  }
+
+  const providedToken = extractModToken(req);
+  const expectedToken = typeof row.mod_token === 'string' ? row.mod_token.trim() : '';
+  if (!expectedToken || !tokensEqual(providedToken, expectedToken)) {
+    return res.status(401).json({ error: 'Invalid server token' });
+  }
+
+  const playerNames = extractPlayerNames(players);
+  const parsedOnline = Number(playersOnline);
+  const parsedMax = Number(maxPlayers);
+  const parsedTps = tps === null || tps === undefined || tps === '' ? NaN : Number(tps);
+  const parsedMspt = mspt === null || mspt === undefined || mspt === '' ? NaN : Number(mspt);
+
+  modSnapshots.set(cleanPackId, {
+    playersOnline: Number.isFinite(parsedOnline) ? Math.max(0, Math.floor(parsedOnline)) : playerNames.length,
+    maxPlayers: Number.isFinite(parsedMax) ? Math.max(0, Math.floor(parsedMax)) : 0,
+    tps: Number.isFinite(parsedTps) ? Math.min(20, Math.max(0, Math.round(parsedTps * 100) / 100)) : null,
+    mspt: Number.isFinite(parsedMspt) ? Math.max(0, Math.round(parsedMspt * 100) / 100) : null,
+    players: playerNames,
+    receivedAt: Date.now(),
+  });
+
+  return res.status(200).json({ ok: true });
+}));
+
+// 1. GET /api/server-status/:packId (public, mod push snapshot or RCON 15s TTL cache + single-flight)
 router.get('/server-status/:packId', asyncHandler(async (req, res) => {
   const packId = String(req.params.packId || '').trim();
   if (!packId) {
@@ -128,8 +228,40 @@ router.get('/server-status/:packId', asyncHandler(async (req, res) => {
   const db = await getDb();
   const row = await db.get('SELECT * FROM pack_servers WHERE pack_id = ?', [packId]);
   if (!row || Number(row.enabled) === 0) {
-    invalidatePackCache(packId);
+    invalidatePackCache(packId, { clearModSnapshot: true });
     return res.json({ configured: false });
+  }
+
+  if (normalizeMode(row.mode) === 'mod') {
+    const snapshot = modSnapshots.get(packId);
+    if (snapshot && (Date.now() - snapshot.receivedAt) <= MOD_SNAPSHOT_TTL_MS) {
+      const enrichedPlayers = await attachPlayerSkins(db, snapshot.players);
+      return res.json({
+        configured: true,
+        online: true,
+        mode: 'mod',
+        publicAddress: row.public_address || '',
+        playersOnline: snapshot.playersOnline,
+        maxPlayers: snapshot.maxPlayers,
+        tps: snapshot.tps,
+        mspt: snapshot.mspt,
+        players: enrichedPlayers,
+        updatedAt: new Date(snapshot.receivedAt).toISOString(),
+      });
+    }
+
+    return res.json({
+      configured: true,
+      online: false,
+      mode: 'mod',
+      publicAddress: row.public_address || '',
+      playersOnline: 0,
+      maxPlayers: 0,
+      tps: null,
+      mspt: null,
+      players: [],
+      updatedAt: new Date().toISOString(),
+    });
   }
 
   const now = Date.now();
@@ -173,22 +305,30 @@ router.get('/admin/pack-servers/:packId', requireAdmin, asyncHandler(async (req,
     return res.json({
       configured: false,
       enabled: false,
+      mode: 'rcon',
       publicAddress: '',
       rconHost: '',
       rconPort: 25575,
       hasPassword: false,
       tpsCommand: 'auto',
+      modToken: '',
+      hasModToken: false,
     });
   }
+
+  const modTokenValue = typeof row.mod_token === 'string' ? row.mod_token : '';
 
   return res.json({
     configured: true,
     enabled: Number(row.enabled) !== 0,
+    mode: normalizeMode(row.mode),
     publicAddress: row.public_address || '',
     rconHost: row.rcon_host || '',
     rconPort: Number(row.rcon_port) || 25575,
     hasPassword: Boolean(row.rcon_password && row.rcon_password.length > 0),
     tpsCommand: row.tps_command || 'auto',
+    modToken: modTokenValue,
+    hasModToken: Boolean(modTokenValue && modTokenValue.length > 0),
   });
 }));
 
@@ -201,58 +341,85 @@ router.put('/admin/pack-servers/:packId', requireAdmin, asyncHandler(async (req,
 
   const {
     enabled,
+    mode,
     publicAddress,
     rconHost,
     rconPort,
     rconPassword,
     tpsCommand,
+    modToken,
   } = req.body || {};
-
-  const isEnabled = enabled === undefined ? true : Boolean(enabled);
-  const host = typeof rconHost === 'string' ? rconHost.trim() : '';
-  const port = rconPort === undefined || rconPort === '' || rconPort === null
-    ? 25575
-    : Number(rconPort);
-  const pubAddr = typeof publicAddress === 'string' ? publicAddress.trim() : '';
-  const tpsCmd = (typeof tpsCommand === 'string' ? tpsCommand.trim() : '') || 'auto';
-  const pwdInput = typeof rconPassword === 'string' ? rconPassword : '';
-
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return res.status(400).json({ error: 'Некорректный RCON порт (допустимо от 1 до 65535)' });
-  }
 
   const db = await getDb();
   const existing = await db.get('SELECT * FROM pack_servers WHERE pack_id = ?', [packId]);
+
+  const isEnabled = enabled === undefined ? true : Boolean(enabled);
+  const finalMode = mode !== undefined ? normalizeMode(mode) : normalizeMode(existing?.mode);
+  const host = typeof rconHost === 'string'
+    ? rconHost.trim()
+    : (existing?.rcon_host || '');
+  const port = rconPort === undefined || rconPort === '' || rconPort === null
+    ? (Number(existing?.rcon_port) || 25575)
+    : Number(rconPort);
+  const pubAddr = typeof publicAddress === 'string' ? publicAddress.trim() : '';
+  const tpsCmd = (typeof tpsCommand === 'string' ? tpsCommand.trim() : '') || (existing?.tps_command || 'auto');
+  const pwdInput = typeof rconPassword === 'string' ? rconPassword : '';
+  const modTokenInput = typeof modToken === 'string' ? modToken.trim() : '';
 
   let finalPassword = '';
   if (pwdInput.length > 0) {
     finalPassword = pwdInput;
   } else if (existing && existing.rcon_password) {
     finalPassword = existing.rcon_password;
-  } else if (isEnabled) {
-    return res.status(400).json({ error: 'Укажите пароль RCON для включения мониторинга сервера' });
   }
 
-  if (isEnabled && !host) {
-    return res.status(400).json({ error: 'Укажите RCON хост сервера' });
+  let finalPort = 25575;
+  if (finalMode === 'rcon') {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return res.status(400).json({ error: 'Некорректный RCON порт (допустимо от 1 до 65535)' });
+    }
+    finalPort = port;
+    if (isEnabled && !host) {
+      return res.status(400).json({ error: 'Укажите RCON хост сервера' });
+    }
+    if (isEnabled && !finalPassword) {
+      return res.status(400).json({ error: 'Укажите пароль RCON для включения мониторинга сервера' });
+    }
+  } else {
+    finalPort = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 25575;
+  }
+
+  let finalModToken = '';
+  if (modTokenInput.length > 0) {
+    finalModToken = modTokenInput;
+  } else if (existing && existing.mod_token) {
+    finalModToken = existing.mod_token;
+  } else if (finalMode === 'mod') {
+    finalModToken = crypto.randomBytes(16).toString('hex');
   }
 
   await db.run(
-    `INSERT INTO pack_servers (pack_id, enabled, public_address, rcon_host, rcon_port, rcon_password, tps_command, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    `INSERT INTO pack_servers (pack_id, enabled, mode, public_address, rcon_host, rcon_port, rcon_password, tps_command, mod_token, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
      ON CONFLICT(pack_id) DO UPDATE SET
        enabled = excluded.enabled,
+       mode = excluded.mode,
        public_address = excluded.public_address,
        rcon_host = excluded.rcon_host,
        rcon_port = excluded.rcon_port,
        rcon_password = excluded.rcon_password,
        tps_command = excluded.tps_command,
+       mod_token = excluded.mod_token,
        updated_at = CURRENT_TIMESTAMP`,
-    [packId, isEnabled ? 1 : 0, pubAddr, host, port, finalPassword, tpsCmd]
+    [packId, isEnabled ? 1 : 0, finalMode, pubAddr, host, finalPort, finalPassword, tpsCmd, finalModToken]
   );
 
-  invalidatePackCache(packId);
-  return res.json({ success: true });
+  const tokenChanged = Boolean(existing && existing.mod_token && existing.mod_token !== finalModToken);
+  invalidatePackCache(packId, {
+    clearModSnapshot: !isEnabled || finalMode !== 'mod' || tokenChanged,
+  });
+
+  return res.json({ success: true, modToken: finalModToken });
 }));
 
 // 4. DELETE /api/admin/pack-servers/:packId (requireAdmin)
@@ -264,7 +431,7 @@ router.delete('/admin/pack-servers/:packId', requireAdmin, asyncHandler(async (r
 
   const db = await getDb();
   await db.run('DELETE FROM pack_servers WHERE pack_id = ?', [packId]);
-  invalidatePackCache(packId);
+  invalidatePackCache(packId, { clearModSnapshot: true });
 
   return res.json({ success: true });
 }));
@@ -273,6 +440,7 @@ router.delete('/admin/pack-servers/:packId', requireAdmin, asyncHandler(async (r
 router.post('/admin/pack-servers/:packId/test', requireAdmin, asyncHandler(async (req, res) => {
   const packId = String(req.params.packId || '').trim();
   const {
+    mode,
     rconHost,
     rconPort,
     rconPassword,
@@ -283,6 +451,30 @@ router.post('/admin/pack-servers/:packId/test', requireAdmin, asyncHandler(async
   const existing = packId
     ? await db.get('SELECT * FROM pack_servers WHERE pack_id = ?', [packId])
     : null;
+
+  const effectiveMode = mode !== undefined ? normalizeMode(mode) : normalizeMode(existing?.mode);
+
+  if (effectiveMode === 'mod') {
+    const snapshot = packId ? modSnapshots.get(packId) : null;
+    if (snapshot && (Date.now() - snapshot.receivedAt) <= MOD_SNAPSHOT_TTL_MS) {
+      const players = await attachPlayerSkins(db, snapshot.players);
+      return res.json({
+        success: true,
+        online: true,
+        playersOnline: snapshot.playersOnline,
+        maxPlayers: snapshot.maxPlayers,
+        tps: snapshot.tps,
+        mspt: snapshot.mspt,
+        players,
+      });
+    }
+
+    return res.json({
+      success: false,
+      online: false,
+      error: 'Данные от серверного мода ещё не поступали (установите DivStatus .jar в папку mods сервера и перезапустите сервер)',
+    });
+  }
 
   const host = (typeof rconHost === 'string' && rconHost.trim())
     ? rconHost.trim()
@@ -335,5 +527,14 @@ router.post('/admin/pack-servers/:packId/test', requireAdmin, asyncHandler(async
     });
   }
 }));
+
+router._modSnapshots = modSnapshots;
+router._helpers = {
+  MOD_SNAPSHOT_TTL_MS,
+  normalizeMode,
+  tokensEqual,
+  extractModToken,
+  extractPlayerNames,
+};
 
 module.exports = router;
