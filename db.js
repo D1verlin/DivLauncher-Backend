@@ -58,6 +58,19 @@ async function getDb() {
       )
     `);
 
+    await dbInstance.exec(`
+      CREATE TABLE IF NOT EXISTS pack_servers (
+        pack_id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        public_address TEXT DEFAULT '',
+        rcon_host TEXT NOT NULL,
+        rcon_port INTEGER NOT NULL DEFAULT 25575,
+        rcon_password TEXT NOT NULL,
+        tps_command TEXT DEFAULT 'auto',
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
     try {
       const badgeCount = await dbInstance.get('SELECT COUNT(*) as count FROM badges');
       if (badgeCount && badgeCount.count === 0) {
