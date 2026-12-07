@@ -72,8 +72,13 @@ function invalidatePackCache(packId, { clearModSnapshot = false } = {}) {
   }
 }
 
+function sanitizeSkinUrl(rawSkinUrl) {
+  const rawUrl = typeof rawSkinUrl === 'string' ? rawSkinUrl.trim() : '';
+  return rawUrl && !rawUrl.includes('textures.minecraft.net') ? rawUrl : null;
+}
+
 /**
- * Enrich an array of Minecraft usernames with local skinUrl from SQLite `users` table.
+ * Enrich an array of Minecraft usernames with local id and skinUrl from SQLite `users` table.
  */
 async function attachPlayerSkins(db, playerNames) {
   if (!Array.isArray(playerNames) || playerNames.length === 0) {
@@ -91,22 +96,28 @@ async function attachPlayerSkins(db, playerNames) {
   const lowerUnique = [...new Set(normalized.map((n) => n.toLowerCase()))];
   const placeholders = lowerUnique.map(() => '?').join(', ');
   const rows = await db.all(
-    `SELECT username, skin_url FROM users WHERE LOWER(username) IN (${placeholders})`,
+    `SELECT id, username, skin_url FROM users WHERE LOWER(username) IN (${placeholders})`,
     lowerUnique
   );
 
-  const skinMap = new Map();
+  const userMap = new Map();
   for (const row of rows) {
     if (!row || !row.username) continue;
-    const rawUrl = typeof row.skin_url === 'string' ? row.skin_url.trim() : '';
-    const safeUrl = rawUrl && !rawUrl.includes('textures.minecraft.net') ? rawUrl : null;
-    skinMap.set(row.username.toLowerCase(), safeUrl);
+    const parsedId = typeof row.id === 'number' ? row.id : Number(row.id);
+    userMap.set(row.username.toLowerCase(), {
+      id: Number.isFinite(parsedId) ? parsedId : null,
+      skinUrl: sanitizeSkinUrl(row.skin_url),
+    });
   }
 
-  return normalized.map((name) => ({
-    name,
-    skinUrl: skinMap.get(name.toLowerCase()) || null,
-  }));
+  return normalized.map((name) => {
+    const info = userMap.get(name.toLowerCase());
+    return {
+      id: info ? info.id : null,
+      name,
+      skinUrl: info ? info.skinUrl : null,
+    };
+  });
 }
 
 async function fetchLivePackStatus(db, row) {
@@ -290,6 +301,36 @@ router.get('/server-status/:packId', asyncHandler(async (req, res) => {
 
   const data = await promise;
   return res.json(data);
+}));
+
+// 1b. GET /api/pack-players?pack=<packName> (public)
+router.get('/pack-players', asyncHandler(async (req, res) => {
+  const packName = typeof req.query.pack === 'string' ? req.query.pack.trim() : '';
+  if (!packName) {
+    return res.json({ players: [] });
+  }
+
+  const db = await getDb();
+  const rows = await db.all(
+    `SELECT id, username, skin_url
+     FROM users
+     WHERE current_activity = 'playing' AND LOWER(TRIM(current_game)) = LOWER(?)
+     ORDER BY username COLLATE NOCASE ASC`,
+    [packName]
+  );
+
+  const players = (Array.isArray(rows) ? rows : [])
+    .filter((row) => row && row.username)
+    .map((row) => {
+      const parsedId = typeof row.id === 'number' ? row.id : Number(row.id);
+      return {
+        id: Number.isFinite(parsedId) ? parsedId : null,
+        name: row.username,
+        skinUrl: sanitizeSkinUrl(row.skin_url),
+      };
+    });
+
+  return res.json({ players });
 }));
 
 // 2. GET /api/admin/pack-servers/:packId (requireAdmin)
